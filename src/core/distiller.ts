@@ -1,0 +1,248 @@
+const STOPWORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'has', 'he',
+  'in', 'is', 'it', 'its', 'of', 'on', 'that', 'the', 'to', 'was', 'were',
+  'will', 'with', 'this', 'these', 'those', 'or', 'but', 'if', 'not', 'what',
+  'when', 'where', 'who', 'why', 'how', 'can', 'could', 'should', 'would',
+]);
+
+export function stemToken(token: string): string {
+  let t = token.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (t.length <= 3) return t;
+  if (t.endsWith('ies') && t.length > 4) return t.slice(0, -3) + 'y';
+  if (t.endsWith('ing') && t.length > 5) return t.slice(0, -3);
+  if (t.endsWith('ed') && t.length > 4) return t.slice(0, -2);
+  if (t.endsWith('es') && t.length > 4) return t.slice(0, -2);
+  if (t.endsWith('s') && !t.endsWith('ss') && t.length > 3) return t.slice(0, -1);
+  return t;
+}
+
+export function tokenize(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9.%$₹€£+-]+/)
+    .map((t) => stemToken(t))
+    .filter((t) => t.length > 1 && !STOPWORDS.has(t));
+}
+
+export function cleanAndNormalizeText(raw: string): string {
+  return raw
+    // Strip markdown image links
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    // Convert markdown links [label](url) to label
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    // Strip HTML tags
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    // Decode common HTML entities
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    // Strip common nav boilerplate phrases
+    .replace(/\b(Skip to (main )?content|Accept (all )?cookies|Cookie Policy|Privacy Policy|Terms of Service|Sign up for our newsletter|Subscribe now)\b/gi, ' ')
+    // Normalize whitespace
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Strips hidden HTML elements (display:none, visibility:hidden, opacity:0,
+ * font-size:0, HTML comments) to prevent hidden prompt injection attacks.
+ */
+export function sanitizeDomForPromptInjection(doc: Document): void {
+  // Remove scripts, styles, noscript, iframe, template, svg
+  const dangerous = doc.querySelectorAll('script, style, noscript, iframe, template, svg');
+  for (const el of dangerous) {
+    el.remove();
+  }
+
+  // Remove HTML comments via TreeWalker or node traversal
+  const removeComments = (node: Node) => {
+    const children = Array.from(node.childNodes);
+    for (const child of children) {
+      if (child.nodeType === 8) {
+        child.parentNode?.removeChild(child);
+      } else {
+        removeComments(child);
+      }
+    }
+  };
+  if (doc.documentElement) {
+    removeComments(doc.documentElement);
+  }
+
+  // Remove hidden elements
+  const allElements = doc.querySelectorAll('*');
+  for (const el of allElements) {
+    const style = (el.getAttribute('style') ?? '').toLowerCase().replace(/\s+/g, '');
+    const ariaHidden = el.getAttribute('aria-hidden');
+    const hiddenAttr = el.hasAttribute('hidden');
+
+    if (
+      hiddenAttr ||
+      ariaHidden === 'true' ||
+      style.includes('display:none') ||
+      style.includes('visibility:hidden') ||
+      style.includes('opacity:0;') ||
+      style === 'opacity:0' ||
+      /font-size:0(px|em|rem|%)?(;|$)/.test(style)
+    ) {
+      el.remove();
+    }
+  }
+}
+
+export function splitIntoPassages(text: string): string[] {
+  const sentences = text
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 20);
+
+  if (sentences.length === 0) {
+    return text.trim() ? [text.trim()] : [];
+  }
+  if (sentences.length <= 3) {
+    return [sentences.join(' ')];
+  }
+
+  // Overlapping 2-3 sentence passages
+  const passages: string[] = [];
+  for (let i = 0; i < sentences.length; i += 2) {
+    const window = sentences.slice(i, i + 3).join(' ');
+    if (window.length > 0) {
+      passages.push(window);
+    }
+    if (i + 3 >= sentences.length) break;
+  }
+  return passages;
+}
+
+function computeFactDensityBonus(passage: string): number {
+  let signals = 0;
+  // Numbers, percentages, currencies, version tags, dates
+  const numbers = passage.match(/\b\d+(?:[.,]\d+)?%?\b/g);
+  if (numbers) signals += Math.min(numbers.length, 4);
+  if (/[$₹€£¥]\s?\d+/.test(passage)) signals += 2;
+  if (/\bv?\d+\.\d+(?:\.\d+)?\b/i.test(passage)) signals += 2;
+  if (/\b(202[4-9]|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b/i.test(passage)) {
+    signals += 2;
+  }
+  return Math.min(1, signals / 6);
+}
+
+function computePositionRecencyBonus(passage: string, index: number, total: number): number {
+  const positionScore = total <= 1 ? 1 : 1 - index / total;
+  const hasRecentMarker =
+    /\b(2026|2025|today|yesterday|latest|released|announced|updated)\b/i.test(passage)
+      ? 0.4
+      : 0;
+  return Math.min(1, positionScore * 0.6 + hasRecentMarker);
+}
+
+export interface ScoredPassage {
+  index: number;
+  text: string;
+  score: number;
+}
+
+export function distillPassages(
+  rawText: string,
+  query: string,
+  maxChars = 2800
+): string {
+  const cleaned = cleanAndNormalizeText(rawText);
+  if (!cleaned) return '';
+
+  const passages = splitIntoPassages(cleaned);
+  if (passages.length === 0) return '';
+
+  const queryTokens = tokenize(query);
+  const querySet = new Set(queryTokens);
+
+  // BM25 parameters
+  const k1 = 1.5;
+  const b = 0.75;
+  const tokenizedPassages = passages.map((p) => tokenize(p));
+  const avgDl =
+    tokenizedPassages.reduce((sum, toks) => sum + toks.length, 0) /
+    Math.max(1, tokenizedPassages.length);
+
+  // Document frequency for query terms
+  const df = new Map<string, number>();
+  for (const qt of querySet) {
+    let count = 0;
+    for (const pToks of tokenizedPassages) {
+      if (pToks.includes(qt)) count += 1;
+    }
+    df.set(qt, count);
+  }
+
+  const N = passages.length;
+  const rawBm25Scores = tokenizedPassages.map((pToks) => {
+    if (querySet.size === 0 || pToks.length === 0) return 0;
+    const tfMap = new Map<string, number>();
+    for (const t of pToks) {
+      tfMap.set(t, (tfMap.get(t) ?? 0) + 1);
+    }
+
+    let bm25 = 0;
+    for (const qt of querySet) {
+      const tf = tfMap.get(qt) ?? 0;
+      if (tf === 0) continue;
+      const docFreq = df.get(qt) ?? 0;
+      const idf = Math.log(1 + (N - docFreq + 0.5) / (docFreq + 0.5));
+      const denom = tf + k1 * (1 - b + b * (pToks.length / Math.max(1, avgDl)));
+      bm25 += idf * ((tf * (k1 + 1)) / denom);
+    }
+    return bm25;
+  });
+
+  const maxBm25 = Math.max(0.0001, ...rawBm25Scores);
+
+  const scored: ScoredPassage[] = passages.map((text, index) => {
+    const bm25Norm = rawBm25Scores[index] / maxBm25;
+    const factBonus = computeFactDensityBonus(text);
+    const posRecencyBonus = computePositionRecencyBonus(text, index, N);
+    // 60% BM25 + 20% Fact Density + 20% Position & Recency
+    const totalScore = bm25Norm * 0.6 + factBonus * 0.2 + posRecencyBonus * 0.2;
+    return { index, text, score: totalScore };
+  });
+
+  // Pick top-ranked passages up to maxChars, then restore original reading order
+  const byRank = [...scored].sort((a, b) => b.score - a.score);
+  const selected: ScoredPassage[] = [];
+  let charCount = 0;
+
+  for (const item of byRank) {
+    const addition = item.text.length + (selected.length > 0 ? 2 : 0);
+    if (charCount + addition > maxChars) {
+      if (selected.length === 0) {
+        selected.push({
+          ...item,
+          text: item.text.slice(0, Math.max(0, maxChars - 3)) + '...',
+        });
+      }
+      break;
+    }
+    selected.push(item);
+    charCount += addition;
+  }
+
+  selected.sort((a, b) => a.index - b.index);
+  return selected.map((s) => s.text).join('\n\n').slice(0, maxChars);
+}
+
+export function clampSummaryText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const truncated = text.slice(0, Math.max(0, maxChars - 14));
+  const lastNewline = truncated.lastIndexOf('\n');
+  if (lastNewline > maxChars * 0.6) {
+    return truncated.slice(0, lastNewline).trimEnd();
+  }
+  return truncated.trimEnd() + '...';
+}

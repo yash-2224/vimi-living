@@ -1,0 +1,54 @@
+{
+  "name": "vimi-living",
+  "version": "1.0.0",
+  "description": "Zero-LLM, Ultra-Lightweight Live Internet Intelligence Extension for Offline, Legacy & Modern AI Models",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist/",
+    "README.md",
+    "package.json"
+  ],
+  "bin": {
+    "vimi-living": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:cloud": "npm run build && npm pack",
+    "start": "node dist/cli.js serve",
+    "build:tests": "tsc -p tsconfig.test.json",
+    "test": "npm run build:tests && node --test dist-tests/tests/unit/*.test.js",
+    "test:smoke": "npm run build:tests && node dist-tests/tests/live-smoke/smoke.js"
+  },
+  "keywords": [
+    "mcp",
+    "ai",
+    "search",
+    "zero-llm",
+    "live-data",
+    "vimi-living",
+    "openai-tools"
+  ],
+  "author": "Yashvardhan Dixit <Starck Industries / NetyCode>",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "@mozilla/readability": "^0.6.0",
+    "linkedom": "^0.18.9",
+    "yahoo-finance2": "^2.14.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
