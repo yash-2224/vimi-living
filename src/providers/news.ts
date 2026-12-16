@@ -5,6 +5,7 @@ import { formatErrorResponse, formatNewsEnvelope } from '../core/formatter.js';
 import { fetchWithGuard } from '../core/http.js';
 import { sharedHealthPool } from '../core/health-pool.js';
 import type { NewsItemDto, ProvenanceStamp, ProviderConfig, VimiResponse } from '../types.js';
+import { fetchAndExtractPage } from './reader.js';
 
 function formatRelativeTime(isoDate: string): string {
   const diffMs = Math.max(0, Date.now() - Date.parse(isoDate));
@@ -261,7 +262,7 @@ export async function queryNews(
     );
 
     deduped.sort((a, b) => Date.parse(b.publishedUtc) - Date.parse(a.publishedUtc));
-    const topItems: NewsItemDto[] = deduped.slice(0, 8).map((d) => ({
+    const candidates: NewsItemDto[] = deduped.slice(0, 6).map((d) => ({
       title: d.title,
       publisher: d.publisher,
       publishedUtc: d.publishedUtc,
@@ -270,6 +271,42 @@ export async function queryNews(
       url: d.url,
       provider: d.provider,
     }));
+
+    // Deep-fetch top 3 direct publisher articles in parallel so we return full facts, not just headlines
+    const enrichIndices: number[] = [];
+    for (let i = 0; i < candidates.length && enrichIndices.length < 3; i++) {
+      const u = candidates[i].url;
+      if (!u.includes('news.google.com') && !u.includes('news.ycombinator.com')) {
+        enrichIndices.push(i);
+      }
+    }
+
+    if (enrichIndices.length > 0) {
+      const perArticleChars = Math.max(280, Math.floor(maxChars * 0.25));
+      const settled = await Promise.allSettled(
+        enrichIndices.map((idx) =>
+          fetchAndExtractPage(candidates[idx].url, rawQuery, {
+            timeoutMs: Math.min(timeoutMs, 2000),
+            maxChars: perArticleChars,
+            allowJinaFallback: false,
+          })
+        )
+      );
+
+      for (let j = 0; j < enrichIndices.length; j++) {
+        const outcome = settled[j];
+        if (outcome.status === 'fulfilled' && outcome.value.distilledText.length >= 60) {
+          const idx = enrichIndices[j];
+          candidates[idx] = {
+            ...candidates[idx],
+            summary: outcome.value.distilledText,
+            provider: `${candidates[idx].provider} + ${outcome.value.extractor}`,
+          };
+        }
+      }
+    }
+
+    const topItems = candidates;
 
     const provenance: ProvenanceStamp[] = topItems.map((item) => ({
       sourceUrl: item.url,
