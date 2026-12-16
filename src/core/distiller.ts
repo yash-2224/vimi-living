@@ -24,6 +24,13 @@ export function tokenize(text: string): string[] {
     .filter((t) => t.length > 1 && !STOPWORDS.has(t));
 }
 
+export function stripWikiCitations(text: string): string {
+  return text
+    .replace(/\[(?:\d+|citation needed|note \d+|[a-z]|edit)\]/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function cleanAndNormalizeText(raw: string): string {
   return raw
     // Strip markdown image links
@@ -42,8 +49,13 @@ export function cleanAndNormalizeText(raw: string): string {
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;/gi, "'")
+    // Strip wiki bracket citations
+    .replace(/\[(?:\d+|citation needed|edit|note \d+)\]/gi, '')
     // Strip common nav boilerplate phrases
-    .replace(/\b(Skip to (main )?content|Accept (all )?cookies|Cookie Policy|Privacy Policy|Terms of Service|Sign up for our newsletter|Subscribe now)\b/gi, ' ')
+    .replace(
+      /\b(Skip to (main )?content|Accept (all )?cookies|Cookie Policy|Privacy Policy|Terms of Service|Sign up for our newsletter|Subscribe now)\b/gi,
+      ' '
+    )
     // Normalize whitespace
     .replace(/[ \t]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
@@ -55,13 +67,11 @@ export function cleanAndNormalizeText(raw: string): string {
  * font-size:0, HTML comments) to prevent hidden prompt injection attacks.
  */
 export function sanitizeDomForPromptInjection(doc: Document): void {
-  // Remove scripts, styles, noscript, iframe, template, svg
   const dangerous = doc.querySelectorAll('script, style, noscript, iframe, template, svg');
   for (const el of dangerous) {
     el.remove();
   }
 
-  // Remove HTML comments via TreeWalker or node traversal
   const removeComments = (node: Node) => {
     const children = Array.from(node.childNodes);
     for (const child of children) {
@@ -76,7 +86,6 @@ export function sanitizeDomForPromptInjection(doc: Document): void {
     removeComments(doc.documentElement);
   }
 
-  // Remove hidden elements
   const allElements = doc.querySelectorAll('*');
   for (const el of allElements) {
     const style = (el.getAttribute('style') ?? '').toLowerCase().replace(/\s+/g, '');
@@ -97,11 +106,48 @@ export function sanitizeDomForPromptInjection(doc: Document): void {
   }
 }
 
+/**
+ * Extracts structured Key: Value facts from HTML infoboxes / summary tables
+ * (e.g., Wikipedia .infobox, .vcard) BEFORE Readability strips table sidebars.
+ */
+export function extractInfoboxFacts(doc: Document, maxFacts = 16): string[] {
+  const facts: string[] = [];
+  const seen = new Set<string>();
+  const tables = doc.querySelectorAll(
+    'table.infobox, table.vcard, table[class*="infobox"], aside.infobox'
+  );
+
+  for (const table of tables) {
+    const rows = table.querySelectorAll('tr');
+    for (const row of rows) {
+      if (facts.length >= maxFacts) break;
+      const th = row.querySelector('th');
+      const td = row.querySelector('td');
+      if (!th || !td) continue;
+
+      const key = stripWikiCitations(cleanAndNormalizeText(th.textContent ?? ''));
+      const val = stripWikiCitations(cleanAndNormalizeText(td.textContent ?? ''));
+      if (!key || !val || key.length > 60 || val.length > 220) continue;
+      if (/^(v\s*t\s*e|coordinates|website|signature)$/i.test(key)) continue;
+
+      const fact = `${key}: ${val}`;
+      const norm = fact.toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        facts.push(fact);
+      }
+    }
+    if (facts.length >= maxFacts) break;
+  }
+
+  return facts;
+}
+
 export function splitIntoPassages(text: string): string[] {
   const sentences = text
     .split(/(?<=[.!?])\s+|\n+/)
     .map((s) => s.trim())
-    .filter((s) => s.length >= 20);
+    .filter((s) => s.length >= 16);
 
   if (sentences.length === 0) {
     return text.trim() ? [text.trim()] : [];
@@ -110,7 +156,7 @@ export function splitIntoPassages(text: string): string[] {
     return [sentences.join(' ')];
   }
 
-  // Overlapping 2-3 sentence passages
+  // Overlapping 2-3 sentence passages, keeping structured Infobox lines intact
   const passages: string[] = [];
   for (let i = 0; i < sentences.length; i += 2) {
     const window = sentences.slice(i, i + 3).join(' ');
@@ -122,26 +168,43 @@ export function splitIntoPassages(text: string): string[] {
   return passages;
 }
 
+const ANSWER_CUE_REGEX =
+  /\b(incumbent|sworn in|assumed office|took office|serving since|currently|present|appointed|elected|chief minister|prime minister|president|governor|ceo|founder|director|leader|head|winner|released|launched|version)\b/i;
+
 function computeFactDensityBonus(passage: string): number {
   let signals = 0;
   // Numbers, percentages, currencies, version tags, dates
   const numbers = passage.match(/\b\d+(?:[.,]\d+)?%?\b/g);
-  if (numbers) signals += Math.min(numbers.length, 4);
+  if (numbers) signals += Math.min(numbers.length, 3);
   if (/[$₹€£¥]\s?\d+/.test(passage)) signals += 2;
   if (/\bv?\d+\.\d+(?:\.\d+)?\b/i.test(passage)) signals += 2;
-  if (/\b(202[4-9]|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2}\b/i.test(passage)) {
+  if (
+    /\b(202[4-9]|19\d\d|20[01]\d|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b/i.test(
+      passage
+    )
+  ) {
     signals += 2;
   }
-  return Math.min(1, signals / 6);
+  // Structured Infobox key-value or proper-noun entity names (e.g. "Mamata Banerjee", "Suvendu Adhikari")
+  if (/\b[A-Z][a-z]{2,}\s+[A-Z][a-z]{2,}\b/.test(passage)) signals += 2;
+  if (/(?:^|\s)(?:Incumbent|Assumed office|Officeholder|Capital|Founded|Born|CEO|Leader):/i.test(passage)) {
+    signals += 3;
+  }
+  if (ANSWER_CUE_REGEX.test(passage)) signals += 2;
+
+  return Math.min(1, signals / 7);
 }
 
 function computePositionRecencyBonus(passage: string, index: number, total: number): number {
+  // Keep mild position bias so generic lead boilerplate doesn't crush deep factual answers
   const positionScore = total <= 1 ? 1 : 1 - index / total;
   const hasRecentMarker =
-    /\b(2026|2025|today|yesterday|latest|released|announced|updated)\b/i.test(passage)
-      ? 0.4
+    /\b(2026|2025|2024|today|yesterday|latest|released|announced|updated|incumbent|currently|sworn in|assumed office)\b/i.test(
+      passage
+    )
+      ? 0.65
       : 0;
-  return Math.min(1, positionScore * 0.6 + hasRecentMarker);
+  return Math.min(1, positionScore * 0.35 + hasRecentMarker);
 }
 
 export interface ScoredPassage {
@@ -164,7 +227,6 @@ export function distillPassages(
   const queryTokens = tokenize(query);
   const querySet = new Set(queryTokens);
 
-  // BM25 parameters
   const k1 = 1.5;
   const b = 0.75;
   const tokenizedPassages = passages.map((p) => tokenize(p));
@@ -172,7 +234,6 @@ export function distillPassages(
     tokenizedPassages.reduce((sum, toks) => sum + toks.length, 0) /
     Math.max(1, tokenizedPassages.length);
 
-  // Document frequency for query terms
   const df = new Map<string, number>();
   for (const qt of querySet) {
     let count = 0;
@@ -208,12 +269,11 @@ export function distillPassages(
     const bm25Norm = rawBm25Scores[index] / maxBm25;
     const factBonus = computeFactDensityBonus(text);
     const posRecencyBonus = computePositionRecencyBonus(text, index, N);
-    // 60% BM25 + 20% Fact Density + 20% Position & Recency
-    const totalScore = bm25Norm * 0.6 + factBonus * 0.2 + posRecencyBonus * 0.2;
+    // 50% BM25 + 30% Fact & Entity-Cue Density + 20% Recency/Position
+    const totalScore = bm25Norm * 0.5 + factBonus * 0.3 + posRecencyBonus * 0.2;
     return { index, text, score: totalScore };
   });
 
-  // Pick top-ranked passages up to maxChars, then restore original reading order
   const byRank = [...scored].sort((a, b) => b.score - a.score);
   const selected: ScoredPassage[] = [];
   let charCount = 0;
@@ -239,7 +299,7 @@ export function distillPassages(
 
 export function clampSummaryText(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
-  const truncated = text.slice(0, Math.max(0, maxChars - 14));
+  const truncated = text.slice(0, Math.max(0, maxChars - 3));
   const lastNewline = truncated.lastIndexOf('\n');
   if (lastNewline > maxChars * 0.6) {
     return truncated.slice(0, lastNewline).trimEnd();

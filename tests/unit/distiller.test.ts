@@ -4,6 +4,7 @@ import { parseHTML } from 'linkedom';
 import {
   cleanAndNormalizeText,
   distillPassages,
+  extractInfoboxFacts,
   sanitizeDomForPromptInjection,
 } from '../../src/core/distiller.js';
 
@@ -45,4 +46,31 @@ test('distillPassages ranks query-relevant + fact-dense passages and enforces ma
   const distilled = distillPassages(doc, 'Bitcoin price December 2026', 320);
   assert.ok(distilled.length <= 320);
   assert.ok(distilled.includes('$98,420.50'));
+});
+
+test('extractInfoboxFacts parses Wikipedia infobox tables and answer cues outrank generic intros', () => {
+  const wikiHtml = `
+    <html><body>
+      <table class="infobox vcard">
+        <tr><th>Incumbent</th><td>Mamata Banerjee[1]</td></tr>
+        <tr><th>Assumed office</th><td>20 May 2011</td></tr>
+        <tr><th>Residence</th><td>Kalighat, Kolkata</td></tr>
+      </table>
+      <p>The Chief Minister of West Bengal is the head of government of the state of West Bengal.</p>
+    </body></html>
+  `;
+  const { document } = parseHTML(wikiHtml);
+  const facts = extractInfoboxFacts(document as unknown as Document);
+  assert.ok(facts.some((f) => f === 'Incumbent: Mamata Banerjee'));
+  assert.ok(facts.some((f) => f === 'Assumed office: 20 May 2011'));
+
+  const genericIntro =
+    'The Chief Minister of West Bengal is the de facto executive head of the state administration according to the Constitution of India. '.repeat(3);
+  const combined = `${genericIntro}\n\nInfobox Facts: ${facts.join('. ')}.`;
+  const distilled = distillPassages(
+    combined,
+    'who is the current Chief Minister of West Bengal',
+    260
+  );
+  assert.ok(distilled.includes('Mamata Banerjee'));
 });

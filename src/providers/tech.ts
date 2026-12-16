@@ -312,7 +312,7 @@ export async function queryTechReleases(
   config: ProviderConfig = {}
 ): Promise<VimiResponse<TechReleaseDto[]>> {
   const start = performance.now();
-  const timeoutMs = config.timeoutMs ?? 2500;
+  const timeoutMs = config.timeoutMs ?? 4500;
   const maxChars = config.maxChars ?? 1800;
   const cacheKey = `tech:${rawQuery.trim().toLowerCase()}:${maxChars}`;
 

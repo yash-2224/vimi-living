@@ -40,7 +40,7 @@ export async function queryFx(
   config: ProviderConfig = {}
 ): Promise<VimiResponse<FxRateDto>> {
   const start = performance.now();
-  const timeoutMs = config.timeoutMs ?? 2000;
+  const timeoutMs = config.timeoutMs ?? 3500;
   const { base, target, amount } = parseFxQuery(rawQuery);
   const cacheKey = `fx:${base}:${target}:${amount}`;
 

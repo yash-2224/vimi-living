@@ -195,30 +195,39 @@ export function formatNewsEnvelope(
   cached: boolean,
   maxChars = 1800
 ): VimiResponse<NewsItemDto[]> {
-  const header = [
-    `### [VIMI LIVE · NEWS_STREAM]`,
-    `Query: ${query}`,
-    `Results (Top ${items.length} · Sorted by Recency):`,
-  ].join('\n');
+  const blocks: string[] = [];
+  const keptItems: NewsItemDto[] = [];
+  const keptProv: ProvenanceStamp[] = [];
+  const prefixReserve = `### [VIMI LIVE · NEWS_STREAM]\nQuery: ${query}\nResults (Top ${items.length} · Sorted by Recency):\n`.length;
+  let usedChars = prefixReserve;
 
-  const lines: string[] = [header];
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    const stamp: ProvenanceStamp = {
+    const stamp: ProvenanceStamp = provenance[i] ?? {
       sourceUrl: item.url,
       timestampUtc: item.publishedUtc,
       provider: item.provider,
       tier: 'REALTIME_FEED',
     };
     const block = [
-      `${i + 1}. ${item.title} (${item.publisher} · ${item.relativeTime}) — ${item.summary}`,
+      `${blocks.length + 1}. ${item.title} (${item.publisher} · ${item.relativeTime}) — ${item.summary}`,
       `   ${formatProvenanceLine(stamp)}`,
     ].join('\n');
-    if (lines.join('\n').length + block.length + 1 > maxChars && i > 0) {
+
+    if (usedChars + block.length + 1 > maxChars && blocks.length > 0) {
       break;
     }
-    lines.push(block);
+    blocks.push(block);
+    keptItems.push(item);
+    keptProv.push(stamp);
+    usedChars += block.length + 1;
   }
+
+  const header = [
+    `### [VIMI LIVE · NEWS_STREAM]`,
+    `Query: ${query}`,
+    `Results (Top ${blocks.length} · Sorted by Recency):`,
+  ].join('\n');
 
   return {
     ok: true,
@@ -226,9 +235,9 @@ export function formatNewsEnvelope(
     query,
     latencyMs,
     cached,
-    summaryMarkdown: clampSummaryText(lines.join('\n'), maxChars),
-    structuredData: items,
-    provenance,
+    summaryMarkdown: clampSummaryText([header, ...blocks].join('\n'), maxChars),
+    structuredData: keptItems,
+    provenance: keptProv,
   };
 }
 
@@ -240,11 +249,11 @@ export function formatTechReleasesEnvelope(
   cached: boolean,
   maxChars = 1800
 ): VimiResponse<TechReleaseDto[]> {
-  const lines: string[] = [
-    `### [VIMI LIVE · STRUCTURED_API]`,
-    `Query: ${query}`,
-    `Releases (${items.length}):`,
-  ];
+  const blocks: string[] = [];
+  const keptItems: TechReleaseDto[] = [];
+  const keptProv: ProvenanceStamp[] = [];
+  const prefixReserve = `### [VIMI LIVE · STRUCTURED_API]\nQuery: ${query}\nReleases (${items.length}):\n`.length;
+  let usedChars = prefixReserve;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -259,18 +268,27 @@ export function formatTechReleasesEnvelope(
       tier: 'LIVE_STRUCTURED' as DataTier,
     };
     const block = [
-      `${i + 1}. ${item.name} [${item.registry}] — Latest: ${item.latestVersion} (Published: ${item.publishedUtc})`,
+      `${blocks.length + 1}. ${item.name} [${item.registry}] — Latest: ${item.latestVersion} (Published: ${item.publishedUtc})`,
       bullets,
       `   ${formatProvenanceLine(stamp)}`,
     ]
       .filter(Boolean)
       .join('\n');
 
-    if (lines.join('\n').length + block.length + 1 > maxChars && i > 0) {
+    if (usedChars + block.length + 1 > maxChars && blocks.length > 0) {
       break;
     }
-    lines.push(block);
+    blocks.push(block);
+    keptItems.push(item);
+    keptProv.push(stamp);
+    usedChars += block.length + 1;
   }
+
+  const header = [
+    `### [VIMI LIVE · STRUCTURED_API]`,
+    `Query: ${query}`,
+    `Releases (${blocks.length}):`,
+  ].join('\n');
 
   return {
     ok: true,
@@ -278,9 +296,9 @@ export function formatTechReleasesEnvelope(
     query,
     latencyMs,
     cached,
-    summaryMarkdown: clampSummaryText(lines.join('\n'), maxChars),
-    structuredData: items,
-    provenance,
+    summaryMarkdown: clampSummaryText([header, ...blocks].join('\n'), maxChars),
+    structuredData: keptItems,
+    provenance: keptProv,
   };
 }
 
@@ -292,11 +310,11 @@ export function formatAcademicEnvelope(
   cached: boolean,
   maxChars = 1800
 ): VimiResponse<AcademicPaperDto[]> {
-  const lines: string[] = [
-    `### [VIMI LIVE · ACADEMIC_PAPERS]`,
-    `Query: ${query}`,
-    `Papers (${items.length}):`,
-  ];
+  const blocks: string[] = [];
+  const keptItems: AcademicPaperDto[] = [];
+  const keptProv: ProvenanceStamp[] = [];
+  const prefixReserve = `### [VIMI LIVE · ACADEMIC_PAPERS]\nQuery: ${query}\nPapers (${items.length}):\n`.length;
+  let usedChars = prefixReserve;
 
   for (let i = 0; i < items.length; i++) {
     const p = items[i];
@@ -308,15 +326,24 @@ export function formatAcademicEnvelope(
       tier: 'VERIFIED_ENCYCLOPEDIA',
     };
     const block = [
-      `${i + 1}. ${p.title} (${authors} · ${p.publishedUtc.slice(0, 10)}) — ${p.abstract}`,
+      `${blocks.length + 1}. ${p.title} (${authors} · ${p.publishedUtc.slice(0, 10)}) — ${p.abstract}`,
       `   ${formatProvenanceLine(stamp)}`,
     ].join('\n');
 
-    if (lines.join('\n').length + block.length + 1 > maxChars && i > 0) {
+    if (usedChars + block.length + 1 > maxChars && blocks.length > 0) {
       break;
     }
-    lines.push(block);
+    blocks.push(block);
+    keptItems.push(p);
+    keptProv.push(stamp);
+    usedChars += block.length + 1;
   }
+
+  const header = [
+    `### [VIMI LIVE · ACADEMIC_PAPERS]`,
+    `Query: ${query}`,
+    `Papers (${blocks.length}):`,
+  ].join('\n');
 
   return {
     ok: true,
@@ -324,9 +351,9 @@ export function formatAcademicEnvelope(
     query,
     latencyMs,
     cached,
-    summaryMarkdown: clampSummaryText(lines.join('\n'), maxChars),
-    structuredData: items,
-    provenance,
+    summaryMarkdown: clampSummaryText([header, ...blocks].join('\n'), maxChars),
+    structuredData: keptItems,
+    provenance: keptProv,
   };
 }
 
@@ -338,30 +365,39 @@ export function formatWebEnvelope(
   cached: boolean,
   maxChars = 1800
 ): VimiResponse<WebSearchItemDto[]> {
-  const lines: string[] = [
-    `### [VIMI LIVE · WEB_DISTILLED]`,
-    `Query: ${query}`,
-    `Results (${items.length}):`,
-  ];
+  const blocks: string[] = [];
+  const keptItems: WebSearchItemDto[] = [];
+  const keptProv: ProvenanceStamp[] = [];
+  const prefixReserve = `### [VIMI LIVE · WEB_DISTILLED]\nQuery: ${query}\nResults (${items.length}):\n`.length;
+  let usedChars = prefixReserve;
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    const stamp: ProvenanceStamp = {
+    const stamp: ProvenanceStamp = provenance[i] ?? {
       sourceUrl: item.url,
       timestampUtc: item.timestampUtc,
       provider: item.provider,
       tier: item.tier,
     };
     const block = [
-      `${i + 1}. ${item.title} — ${item.snippet}`,
+      `${blocks.length + 1}. ${item.title} — ${item.snippet}`,
       `   ${formatProvenanceLine(stamp)}`,
     ].join('\n');
 
-    if (lines.join('\n').length + block.length + 1 > maxChars && i > 0) {
+    if (usedChars + block.length + 1 > maxChars && blocks.length > 0) {
       break;
     }
-    lines.push(block);
+    blocks.push(block);
+    keptItems.push(item);
+    keptProv.push(stamp);
+    usedChars += block.length + 1;
   }
+
+  const header = [
+    `### [VIMI LIVE · WEB_DISTILLED]`,
+    `Query: ${query}`,
+    `Results (${blocks.length}):`,
+  ].join('\n');
 
   return {
     ok: true,
@@ -369,9 +405,9 @@ export function formatWebEnvelope(
     query,
     latencyMs,
     cached,
-    summaryMarkdown: clampSummaryText(lines.join('\n'), maxChars),
-    structuredData: items,
-    provenance,
+    summaryMarkdown: clampSummaryText([header, ...blocks].join('\n'), maxChars),
+    structuredData: keptItems,
+    provenance: keptProv,
   };
 }
 

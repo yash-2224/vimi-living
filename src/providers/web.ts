@@ -7,6 +7,7 @@ import { sharedHealthPool } from '../core/health-pool.js';
 import { fetchWithGuard } from '../core/http.js';
 import { ProviderHttpError, raceProviders } from '../core/race.js';
 import type { ProvenanceStamp, ProviderConfig, RaceCandidate, VimiResponse, WebSearchItemDto } from '../types.js';
+import { fetchAndExtractPage } from './reader.js';
 
 // Curated rotating pool of 15+ public JSON-enabled SearXNG instances
 export const SEARXNG_INSTANCES = [
@@ -116,12 +117,28 @@ function makeSearXngCandidate(instanceBase: string, query: string): RaceCandidat
 
 async function fetchWikipediaSummary(query: string, signal: AbortSignal): Promise<WebSearchItemDto | null> {
   const cleaned = query
-    .replace(/^(who is|what is|define|explain|about|tell me about)\s+/i, '')
+    .replace(/^(who is|what is|where is|when was|define|explain|about|tell me about)\s+(the\s+)?(current\s+)?/i, '')
+    .replace(/[?!.]+$/g, '')
     .trim();
-  if (!cleaned || cleaned.split(/\s+/).length > 5) return null;
+  if (!cleaned) return null;
 
   try {
-    const titleSlug = encodeURIComponent(cleaned.replace(/\s+/g, '_'));
+    // First try direct REST summary if short, else resolve exact page title via Wikipedia search API
+    let pageTitle = cleaned;
+    if (cleaned.split(/\s+/).length > 3) {
+      const searchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+        cleaned
+      )}&srlimit=1&format=json`;
+      const searchRes = await fetchWithGuard(searchUrl, { signal, mode: 'api' });
+      const searchJson = JSON.parse(searchRes.text) as {
+        query?: { search?: Array<{ title?: string }> };
+      };
+      if (searchJson.query?.search?.[0]?.title) {
+        pageTitle = searchJson.query.search[0].title;
+      }
+    }
+
+    const titleSlug = encodeURIComponent(pageTitle.replace(/\s+/g, '_'));
     const url = `https://en.wikipedia.org/api/rest_v1/page/summary/${titleSlug}`;
     const res = await fetchWithGuard(url, { signal, mode: 'api' });
     const json = JSON.parse(res.text) as {
@@ -134,7 +151,7 @@ async function fetchWikipediaSummary(query: string, signal: AbortSignal): Promis
     if (!json.extract || json.type === 'disambiguation') return null;
 
     return {
-      title: json.title ?? cleaned,
+      title: json.title ?? pageTitle,
       snippet: cleanAndNormalizeText(json.extract).slice(0, 420),
       url: canonicalizeUrl(
         json.content_urls?.desktop?.page ?? `https://en.wikipedia.org/wiki/${titleSlug}`
@@ -213,12 +230,54 @@ async function searchStartpageHtml(query: string, signal: AbortSignal): Promise<
   return items;
 }
 
+/**
+ * Deep-fetches and query-distills the top 1-2 SERP URLs (including Wikipedia .infobox
+ * tables and article prose) so answers aren't limited to truncated SERP meta snippets.
+ */
+async function enrichTopResults(
+  items: WebSearchItemDto[],
+  rawQuery: string,
+  perPageMaxChars: number,
+  timeoutMs: number
+): Promise<WebSearchItemDto[]> {
+  if (items.length === 0) return items;
+
+  const targets = items.slice(0, 2);
+  const settled = await Promise.allSettled(
+    targets.map((item) =>
+      fetchAndExtractPage(item.url, rawQuery, {
+        timeoutMs,
+        maxChars: perPageMaxChars,
+        allowJinaFallback: false, // Keep web race fast; local Readability + Infobox only
+      })
+    )
+  );
+
+  return items.map((item, idx) => {
+    if (idx >= targets.length) return item;
+    const outcome = settled[idx];
+    if (outcome.status !== 'fulfilled') return item;
+
+    const extracted = outcome.value;
+    if (!extracted.distilledText || extracted.distilledText.length < 40) {
+      return item;
+    }
+
+    return {
+      ...item,
+      snippet: extracted.distilledText,
+      provider: `${item.provider} + ${extracted.extractor}`,
+      timestampUtc: extracted.publishedTime ?? item.timestampUtc,
+    };
+  });
+}
+
 export async function queryWeb(
   rawQuery: string,
   config: ProviderConfig = {}
 ): Promise<VimiResponse<WebSearchItemDto[]>> {
   const start = performance.now();
-  const timeoutMs = config.timeoutMs ?? 2500;
+  const timeoutMs = config.timeoutMs ?? 3500;
   const maxChars = config.maxChars ?? 1800;
   const cacheKey = `web:${rawQuery.trim().toLowerCase()}:${maxChars}`;
 
@@ -233,7 +292,6 @@ export async function queryWeb(
     }
   }
 
-  // Pick top 3 fastest healthy SearXNG instances from the 16-instance pool
   const rankedSearxIds = sharedHealthPool
     .rankIds(SEARXNG_INSTANCES.map((u) => `searxng:${u}`))
     .slice(0, 3)
@@ -255,18 +313,17 @@ export async function queryWeb(
 
   // Start optional Wikipedia entity lookup in parallel with the web race
   const wikiCtrl = new AbortController();
-  const wikiTimer = setTimeout(() => wikiCtrl.abort(), Math.min(timeoutMs, 1500));
+  const wikiTimer = setTimeout(() => wikiCtrl.abort(), Math.min(timeoutMs, 1800));
   const wikiPromise = fetchWikipediaSummary(rawQuery, wikiCtrl.signal).finally(() =>
     clearTimeout(wikiTimer)
   );
 
   try {
-    let winnerData: WebSearchItemDto[];
+    let winnerData: WebSearchItemDto[] = [];
     try {
       const winner = await raceProviders(primaryCandidates, { timeoutMs });
       winnerData = winner.data;
     } catch {
-      // Secondary resilience fallback: Startpage + Mojeek HTML race
       const fallbackCandidates: RaceCandidate<WebSearchItemDto[]>[] = [
         {
           id: 'startpage-html',
@@ -289,15 +346,31 @@ export async function queryWeb(
           }),
         },
       ];
-      const fallbackWinner = await raceProviders(fallbackCandidates, { timeoutMs });
-      winnerData = fallbackWinner.data;
+      try {
+        const fallbackWinner = await raceProviders(fallbackCandidates, { timeoutMs });
+        winnerData = fallbackWinner.data;
+      } catch (fallbackErr) {
+        const wikiFallback = await wikiPromise;
+        if (!wikiFallback) {
+          throw fallbackErr;
+        }
+      }
     }
 
     const wikiItem = await wikiPromise;
     const merged = wikiItem ? [wikiItem, ...winnerData] : winnerData;
-    const deduped = deduplicateItems(merged, 0.75).slice(0, 6);
+    const deduped = deduplicateItems(merged, 0.75).slice(0, 5);
 
-    const provenance: ProvenanceStamp[] = deduped.map((item) => ({
+    // Deep-fetch and distill the top 2 URLs (including .infobox tables) in parallel
+    const perPageBudget = Math.max(380, Math.floor(maxChars * 0.34));
+    const enriched = await enrichTopResults(
+      deduped,
+      rawQuery,
+      perPageBudget,
+      Math.min(timeoutMs, 1800)
+    );
+
+    const provenance: ProvenanceStamp[] = enriched.map((item) => ({
       sourceUrl: item.url,
       timestampUtc: item.timestampUtc,
       provider: item.provider,
@@ -306,7 +379,7 @@ export async function queryWeb(
 
     const response = formatWebEnvelope(
       rawQuery,
-      deduped,
+      enriched,
       provenance,
       Math.max(1, Math.round(performance.now() - start)),
       false,

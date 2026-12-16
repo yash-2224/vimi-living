@@ -61,7 +61,7 @@ export async function queryCrypto(
   config: ProviderConfig = {}
 ): Promise<VimiResponse<CryptoQuoteDto>> {
   const start = performance.now();
-  const timeoutMs = config.timeoutMs ?? 2000;
+  const timeoutMs = config.timeoutMs ?? 3500;
   const meta = normalizeCryptoQuery(rawQuery);
   const cacheKey = `crypto:${meta.binancePair}`;
 

@@ -49,7 +49,7 @@ export async function queryWeather(
   config: ProviderConfig = {}
 ): Promise<VimiResponse<WeatherDto>> {
   const start = performance.now();
-  const timeoutMs = config.timeoutMs ?? 3000;
+  const timeoutMs = config.timeoutMs ?? 5500;
   const city = extractCityName(rawQuery);
   const cacheKey = `weather:${city.toLowerCase()}`;
 
